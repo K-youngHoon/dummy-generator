@@ -2,7 +2,8 @@
 /**
  * dummygen.js
  * - 확장자, 용량 입력
- * - 이미지 확장자일 경우 가로/세로, 랜덤 이미지 API를 반영하여 용량 맞춤 생성
+ * - 이미지 확장자일 경우 가로/세로, 랜덤 이미지 API를 반영하고
+ *   우측 하단에 파일 이름을 합성한 뒤, 패딩을 추가해 정확한 용량으로 생성
  * - xlsx는 실제 엑셀 파일로 생성하고 필요하면 더미 데이터를 추가해 용량 맞춤
  *
  * 사용:
@@ -16,7 +17,7 @@
 const fs = require("fs");
 const path = require("path");
 const inquirer = require("inquirer");
-const sharp = require("sharp");
+const sharp = require("sharp"); // 설치 필요: npm install sharp
 const ExcelJS = require("exceljs");
 const crypto = require("crypto");
 
@@ -32,26 +33,21 @@ async function createTxtFile(filePath, sizeBytes) {
 
     function write() {
       let ok = true;
-
       while (written < sizeBytes && ok) {
         const remaining = sizeBytes - written;
         const toWrite =
           remaining >= chunkSize ? chunk : Buffer.alloc(remaining, 0);
-
         ok = stream.write(toWrite);
         written += toWrite.length;
       }
-
       if (written >= sizeBytes) {
         stream.end();
       } else {
         stream.once("drain", write);
       }
     }
-
     stream.on("finish", resolve);
     stream.on("error", reject);
-
     write();
   });
 }
@@ -70,9 +66,9 @@ function parseSizeToBytes(sizeStr) {
 }
 
 /**
- * [핵심 추가] API를 통해 랜덤 이미지를 가져오고, 크기 조정 후 정확한 용량(패딩)으로 이미지 저장
+ * [핵심 기능] API 이미지 가져오기 -> 파일명 합성 -> 용량 맞춤 저장
  */
-async function createRandomImage(
+async function createRandomImageWithWatermark(
   filePath,
   width,
   height,
@@ -81,6 +77,7 @@ async function createRandomImage(
 ) {
   const normalizedFormat =
     format.toLowerCase() === "jpg" ? "jpeg" : format.toLowerCase();
+  const fileName = path.basename(filePath); // 합성할 파일 이름 추출
 
   // 1. Picsum API를 통해 지정된 크기의 랜덤 이미지 다운로드
   const randomImageUrl = `https://picsum.photos/${width}/${height}`;
@@ -88,12 +85,41 @@ async function createRandomImage(
   if (!response.ok) {
     throw new Error(`이미지 다운로드 실패 (상태 코드: ${response.status})`);
   }
-
   const arrayBuffer = await response.arrayBuffer();
   const inputBuffer = Buffer.from(arrayBuffer);
 
-  // 2. Sharp로 이미지 크기 및 포맷 재정렬
-  let imagePipeline = sharp(inputBuffer).resize(width, height);
+  // 2. [추가] 이미지 크기에 맞춘 동적 텍스트(SVG) 생성 로직
+  // 글자 크기는 너비의 5%로 설정하되, 너무 작거나 크지 않게 제한 (최소 20px, 최대 100px)
+  const fontSize = Math.max(20, Math.min(100, Math.floor(width * 0.05)));
+
+  // 텍스트 가독성을 위해 그림자(필터) 효과가 포함된 SVG 생성
+  const svgText = `
+    <svg width="${width}" height="${height}">
+      <style>
+        .title { fill: white; font-size: ${fontSize}px; font-weight: bold; font-family: sans-serif; }
+        .shadow { fill: black; font-size: ${fontSize}px; font-weight: bold; font-family: sans-serif; opacity: 0.7; }
+      </style>
+      <defs>
+        <filter id="flood" x="0" y="0" width="100%" height="100%">
+          <feFlood flood-color="black" flood-opacity="0.5"/>
+          <feComposite in="SourceGraphic" operator="over"/>
+        </filter>
+      </defs>
+      <!-- 우측 하단 배치를 위한 좌표 계산 (여백 포함) -->
+      <text x="${width - fontSize * 0.6}" y="${height - fontSize * 0.7}" text-anchor="end" class="shadow" dy="${fontSize * 0.05}">${fileName}</text>
+      <text x="${width - fontSize * 0.6}" y="${height - fontSize * 0.7}" text-anchor="end" class="title">${fileName}</text>
+    </svg>
+  `;
+
+  // 3. Sharp로 이미지 크기 조정 및 텍스트 합성
+  let imagePipeline = sharp(inputBuffer)
+    .resize(width, height) // 1차 API 크기가 맞더라도 강제 확인
+    .composite([
+      {
+        input: Buffer.from(svgText), // SVG 텍스트를 버퍼로 변환하여 합성
+        blend: "over", // 원본 위에 덮어쓰기
+      },
+    ]);
 
   if (normalizedFormat === "jpeg") {
     imagePipeline = imagePipeline.jpeg({ quality: 90 });
@@ -101,23 +127,24 @@ async function createRandomImage(
     imagePipeline = imagePipeline.png({ compressionLevel: 6 });
   }
 
+  // 합성이 완료된 이미지 버퍼 생성
   const processedImageBuffer = await imagePipeline.toBuffer();
   const currentSize = processedImageBuffer.length;
 
   let finalBuffer;
   if (currentSize > targetSizeBytes) {
     console.warn(
-      `\n   [주의] 생성된 이미지 자체 용량(${currentSize}B)이 설정값(${targetSizeBytes}B)을 초과했습니다. 품질 저하 없이 그대로 저장합니다.`,
+      `\n   [주의] 합성된 이미지 자체 용량(${currentSize}B)이 설정값(${targetSizeBytes}B)을 초과했습니다. 그대로 저장합니다.`,
     );
     finalBuffer = processedImageBuffer;
   } else {
-    // 3. 목표 용량과의 오차 바이트만큼 암호학적 난수 바이트(패딩) 생성 후 병합
+    // 4. 목표 용량과의 오차 바이트만큼 패딩 바이트 생성 후 병합
     const paddingSize = targetSizeBytes - currentSize;
     const paddingBuffer = crypto.randomBytes(paddingSize);
     finalBuffer = Buffer.concat([processedImageBuffer, paddingBuffer]);
   }
 
-  // 4. 저장
+  // 5. 저장
   fs.writeFileSync(filePath, finalBuffer);
 }
 
@@ -153,14 +180,13 @@ async function main() {
       validate: (v) => !!v || "입력 필요",
     },
     {
-      // 이미지 확장자 여부와 관계없이 용량을 무조건 물어보도록 수정했습니다.
       name: "size",
       message: "원하는 파일 용량 (예: 10MB, 512KB):",
       validate: (v) => !!v || "입력 필요",
     },
     {
       name: "filename",
-      message: "파일명",
+      message: "파일명 (루프 생성 시 {n} 사용 가능)",
       default: "dummy",
     },
     {
@@ -183,14 +209,14 @@ async function main() {
       {
         name: "width",
         message: "이미지 너비(px):",
-        default: "800",
+        default: "1920",
         validate: (v) =>
           (Number.isInteger(Number(v)) && Number(v) > 0) || "양의 정수 입력",
       },
       {
         name: "height",
         message: "이미지 높이(px):",
-        default: "600",
+        default: "1080",
         validate: (v) =>
           (Number.isInteger(Number(v)) && Number(v) > 0) || "양의 정수 입력",
       },
@@ -203,6 +229,7 @@ async function main() {
   }
 
   // 기본 바탕화면 경로 (사용 중인 환경에 맞추어 조절 가능)
+  // 예: process.env.USERPROFILE + "\\Desktop"
   const baseDir = "C:\\Users\\user\\Desktop";
 
   // 생성 루프
@@ -217,8 +244,8 @@ async function main() {
 
     try {
       if (isImageExt(ext)) {
-        // [수정] 이제 흰 배경이 아니라 API를 사용해 고유하고 정확한 크기/용량을 갖춘 이미지를 다운로드 및 패딩하여 저장합니다.
-        await createRandomImage(
+        // [수정된 함수 호출] API 이미지 다운로드 + 파일명 합성 + 용량 패딩 처리
+        await createRandomImageWithWatermark(
           outPath,
           imgDim.width,
           imgDim.height,
