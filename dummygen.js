@@ -2,7 +2,7 @@
 /**
  * dummygen.js
  * - 확장자, 용량 입력
- * - 이미지 확장자일 경우 가로/세로 입력 (흰 배경)
+ * - 이미지 확장자일 경우 가로/세로, 랜덤 이미지 API를 반영하여 용량 맞춤 생성
  * - xlsx는 실제 엑셀 파일로 생성하고 필요하면 더미 데이터를 추가해 용량 맞춤
  *
  * 사용:
@@ -16,10 +16,13 @@
 const fs = require("fs");
 const path = require("path");
 const inquirer = require("inquirer");
-const Jimp = require("jimp");
+const sharp = require("sharp");
 const ExcelJS = require("exceljs");
 const crypto = require("crypto");
 
+/**
+ * 텍스트 또는 일반 더미 파일 생성 (스트림 방식)
+ */
 async function createTxtFile(filePath, sizeBytes) {
   return new Promise((resolve, reject) => {
     const stream = fs.createWriteStream(filePath);
@@ -36,7 +39,6 @@ async function createTxtFile(filePath, sizeBytes) {
           remaining >= chunkSize ? chunk : Buffer.alloc(remaining, 0);
 
         ok = stream.write(toWrite);
-
         written += toWrite.length;
       }
 
@@ -54,6 +56,9 @@ async function createTxtFile(filePath, sizeBytes) {
   });
 }
 
+/**
+ * 용량 문자열을 바이트 단위 정수로 파싱 (예: 10MB -> 10485760)
+ */
 function parseSizeToBytes(sizeStr) {
   const s = String(sizeStr).trim().toUpperCase();
   const m = s.match(/^([\d,.]+)\s*(B|KB|MB|GB)?$/);
@@ -64,60 +69,72 @@ function parseSizeToBytes(sizeStr) {
   return Math.round(num * mul);
 }
 
-async function createRawFile(filePath, sizeBytes) {
-  return new Promise((resolve, reject) => {
-    const stream = fs.createWriteStream(filePath, { flags: "w" });
-    const chunk = Buffer.alloc(Math.min(sizeBytes, 1024 * 1024), 0);
-    let written = 0;
-    function writeNext() {
-      while (written < sizeBytes) {
-        const remaining = sizeBytes - written;
-        const toWrite =
-          remaining >= chunk.length ? chunk : Buffer.alloc(remaining, 0);
-        if (!stream.write(toWrite)) {
-          stream.once("drain", writeNext);
-          return;
-        }
-        written += toWrite.length;
-      }
-      stream.end();
-    }
-    stream.on("finish", () => resolve());
-    stream.on("error", (err) => reject(err));
-    writeNext();
-  });
-}
+/**
+ * [핵심 추가] API를 통해 랜덤 이미지를 가져오고, 크기 조정 후 정확한 용량(패딩)으로 이미지 저장
+ */
+async function createRandomImage(
+  filePath,
+  width,
+  height,
+  format,
+  targetSizeBytes,
+) {
+  const normalizedFormat =
+    format.toLowerCase() === "jpg" ? "jpeg" : format.toLowerCase();
 
-async function createWhiteImage(filePath, width, height, format) {
-  try {
-    const image = new Jimp.Jimp({
-      width,
-      height,
-      color: "#ffffffff", // 흰색 배경
-    });
-
-    image.write(filePath);
-
-    console.log(`이미지 저장 성공: ${filePath}`);
-  } catch (err) {
-    // Jimp.create 또는 writeAsync에서 발생한 오류를 여기서 처리합니다.
-    console.error("이미지 처리 중 오류 발생:", err);
-    // 오류를 다시 throw하여 이 함수를 호출한 곳에서 catch할 수 있도록 합니다.
-    throw new Error(`이미지 저장 실패: ${err.message}`);
+  // 1. Picsum API를 통해 지정된 크기의 랜덤 이미지 다운로드
+  const randomImageUrl = `https://picsum.photos/${width}/${height}`;
+  const response = await fetch(randomImageUrl);
+  if (!response.ok) {
+    throw new Error(`이미지 다운로드 실패 (상태 코드: ${response.status})`);
   }
+
+  const arrayBuffer = await response.arrayBuffer();
+  const inputBuffer = Buffer.from(arrayBuffer);
+
+  // 2. Sharp로 이미지 크기 및 포맷 재정렬
+  let imagePipeline = sharp(inputBuffer).resize(width, height);
+
+  if (normalizedFormat === "jpeg") {
+    imagePipeline = imagePipeline.jpeg({ quality: 90 });
+  } else if (normalizedFormat === "png") {
+    imagePipeline = imagePipeline.png({ compressionLevel: 6 });
+  }
+
+  const processedImageBuffer = await imagePipeline.toBuffer();
+  const currentSize = processedImageBuffer.length;
+
+  let finalBuffer;
+  if (currentSize > targetSizeBytes) {
+    console.warn(
+      `\n   [주의] 생성된 이미지 자체 용량(${currentSize}B)이 설정값(${targetSizeBytes}B)을 초과했습니다. 품질 저하 없이 그대로 저장합니다.`,
+    );
+    finalBuffer = processedImageBuffer;
+  } else {
+    // 3. 목표 용량과의 오차 바이트만큼 암호학적 난수 바이트(패딩) 생성 후 병합
+    const paddingSize = targetSizeBytes - currentSize;
+    const paddingBuffer = crypto.randomBytes(paddingSize);
+    finalBuffer = Buffer.concat([processedImageBuffer, paddingBuffer]);
+  }
+
+  // 4. 저장
+  fs.writeFileSync(filePath, finalBuffer);
 }
 
+/**
+ * 엑셀 더미 데이터 생성 및 저장
+ */
 async function createXlsxWithSize(filePath, sizeBytes) {
   const workbook = new ExcelJS.Workbook();
   const sheet = workbook.addWorksheet("Sheet1");
 
-  console.log("▶ 랜덤 데이터 생성 중...");
+  console.log("   ▶ 랜덤 데이터 생성 중...");
   const randomBytes = crypto.randomBytes(sizeBytes);
   const randomText = randomBytes.toString("hex");
 
   sheet.getCell("A1").value = randomText;
 
-  console.log("▶ 엑셀 파일 압축 및 저장 중...");
+  console.log("   ▶ 엑셀 파일 압축 및 저장 중...");
   const buffer = await workbook.xlsx.writeBuffer();
 
   fs.writeFileSync(filePath, buffer);
@@ -136,9 +153,9 @@ async function main() {
       validate: (v) => !!v || "입력 필요",
     },
     {
+      // 이미지 확장자 여부와 관계없이 용량을 무조건 물어보도록 수정했습니다.
       name: "size",
       message: "원하는 파일 용량 (예: 10MB, 512KB):",
-      when: (answers) => !isImageExt(answers.ext),
       validate: (v) => !!v || "입력 필요",
     },
     {
@@ -184,6 +201,8 @@ async function main() {
       format: ext.toLowerCase(),
     };
   }
+
+  // 기본 바탕화면 경로 (사용 중인 환경에 맞추어 조절 가능)
   const baseDir = "C:\\Users\\user\\Desktop";
 
   // 생성 루프
@@ -191,31 +210,33 @@ async function main() {
     const fname = filenameTemplate.includes("{n}")
       ? filenameTemplate.replace("{n}", String(i))
       : count === 1
-      ? filenameTemplate
-      : `${filenameTemplate}${i}`;
+        ? filenameTemplate
+        : `${filenameTemplate}${i}`;
     const outPath = path.join(baseDir, `${fname}.${ext}`);
     console.log(`-> 생성중: ${outPath} (목표: ${sizeBytes} bytes)`);
 
     try {
       if (isImageExt(ext)) {
-        await createWhiteImage(
+        // [수정] 이제 흰 배경이 아니라 API를 사용해 고유하고 정확한 크기/용량을 갖춘 이미지를 다운로드 및 패딩하여 저장합니다.
+        await createRandomImage(
           outPath,
           imgDim.width,
           imgDim.height,
-          imgDim.format
+          imgDim.format,
+          sizeBytes,
         );
-        console.log(`   이미지 생성 완료: ${outPath})`);
+        console.log(
+          `   이미지 생성 완료: ${outPath} (${fs.statSync(outPath).size} bytes)`,
+        );
       } else if (ext === "xlsx") {
         await createXlsxWithSize(outPath, sizeBytes);
         console.log(
-          `   xlsx 생성 완료: ${outPath} (${fs.statSync(outPath).size} bytes)`
+          `   xlsx 생성 완료: ${outPath} (${fs.statSync(outPath).size} bytes)`,
         );
       } else {
         await createTxtFile(outPath, sizeBytes);
         console.log(
-          `   더미 파일 생성 완료: ${outPath} (${
-            fs.statSync(outPath).size
-          } bytes)`
+          `   더미 파일 생성 완료: ${outPath} (${fs.statSync(outPath).size} bytes)`,
         );
       }
     } catch (err) {
